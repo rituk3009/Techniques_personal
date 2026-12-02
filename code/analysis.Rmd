@@ -1,0 +1,457 @@
+---
+title: "Lakshadweep Marine Heat Stress"
+author: "Ritu Krishna Raju"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## Loading packages
+```{r load, echo=FALSE}
+library(tidyverse)
+library(lubridate)
+```
+## Importing dataset 
+```{r import}
+sst_raw <- readr::read_csv(
+  "C:/Users/rituk/Downloads/Lakshadweep_Daily_SST - Lakshadweep_Daily_SST.csv",
+  col_types = readr::cols(
+    Date = readr::col_character(),
+    SST = readr::col_double(),
+    SST_anomaly = readr::col_double()
+  )
+)
+#tells R that Date is text, SST and SST_anomaly is numeric
+```
+## Cleaning the dataset
+```{r cleaning}
+#converting dates to day-month-year format
+sst_data <- sst_raw %>%
+  filter(Date != "date") %>%
+  mutate(Date = lubridate::dmy(Date)) %>%
+  arrange(Date)   
+  
+head(sst_data)
+
+# Number of observations
+nrow(sst_data)
+
+# Check missing values in each column
+colSums(is.na(sst_data))
+
+# Check for duplicate dates
+sum(duplicated(sst_data$Date))
+
+# Check date range
+range(sst_data$Date)
+
+# Check time gaps between observations
+date_gaps <- diff(sst_data$Date)
+
+summary(as.numeric(date_gaps))
+```
+Clean dataset
+- 12783 daily observations from 1991-2025
+- No missing SST or anomaly values
+- No duplicate values 
+- time interval between observations is consistently one day
+- max interval is 2 days, one day might be missing 
+```{r}
+sst_data %>%
+  mutate(gap = as.numeric(Date - lag(Date))) %>%
+  filter(gap > 1)
+
+date_gaps <- diff(sst_data$Date)
+
+gap_position <- which(date_gaps > 1)
+
+sst_data[c(gap_position, gap_position + 1), ]
+
+sst_data %>%
+  filter(Date >= as.Date("2025-01-12") &
+         Date <= as.Date("2025-01-16"))
+
+```
+- 14 January 2025 has no observation
+
+## Extracting day and year
+
+```{r}
+sst_data <- sst_data %>%
+  mutate(
+    Year = lubridate::year(Date),
+    Day_of_year = lubridate::yday(Date)
+  )
+head(sst_data)
+```
+Year: the calender year of each observation
+Day_of_year: the day number within that year (eg. 1 January is day 1)
+
+## Calculating daily climatology
+Climatology represents the average SST for each day of the year, calculated setting the 1991-2020 baseline to use as a reference period. 
+
+```{r}
+sst_climatology <- sst_data %>%
+  filter(Year >= 1991, Year <= 2020) %>%
+  group_by(Day_of_year) %>%
+  summarise(
+    Mean_SST = mean(SST, na.rm = TRUE),
+    .groups = "drop"
+  )
+head(sst_climatology)
+summary(sst_climatology)
+nrow(sst_climatology)
+```
+## Plotting climatology 
+
+```{r}
+ggplot(sst_climatology, aes(x = Day_of_year, y = Mean_SST)) +
+  geom_line() +
+  labs(
+    title = "Daily SST Climatology around Lakshadweep (1991-2020)",
+    x = "Day of the year",
+    y = "Mean Sea Surface Temperature (°C)"
+  ) +
+  theme_minimal()
+```
+## Calculating 90th-percentile 
+The 90th percentile is the temperature below which 90% of the baseline observations fall. It will be used to identify unusually warm conditions for each time of year. 
+
+```{r}
+#preparing baseline data 
+baseline_data <- sst_data %>%
+  filter(Year >= 1991, Year <= 2020) %>%
+  mutate(
+    Month_Day = format(Date, "%m-%d")
+  )
+#keeps only the 1991-2020 obs and creates a calender day label eg. 01-15 for 15 January
+
+head(baseline_data)
+nrow(baseline_data)
+```
+Using the 11-day moving window approach followed by Hobday et al. 2016. The idea is to calculate separate temperature thresholds for every calender day, eg. the threshold for 15 January will use SST obs from 10-20 January across the baseline years. 
+```{r}
+#removing 29th February, to keep a consistent 365-day calender
+baseline_365 <- baseline_data %>%
+  filter(Month_Day != "02-29") %>%
+  mutate(
+    Day_365 = as.integer(
+      as.Date(paste0("2001-", Month_Day)) -
+        as.Date("2001-01-01")
+    ) + 1
+  )
+nrow(baseline_365)
+head(baseline_365)
+range(baseline_365$Day_365)
+```
+
+```{r}
+#Calculating the threshold 
+threshold_table <- tibble(Day_365 = 1:365) %>% #creates a small data frame as a calender
+  mutate(
+    Threshold_90 = purrr::map_dbl(Day_365, function(day) {
+#"map" repeats a function for every value in Day_365; "function(day)" tells R what to do for each individual day; "_dbl" means the function returns a numeric value (a double)
+      window_days <- ((day + (-5:5) - 1) %% 365) + 1
+#creating a 11 day window: "-5:5" generates 11 numbers and adds 5 days before and after every day; "%%365" corrects for beginning and end of the year, %% calculates the remainder after division, allowing us to wrap around the calender so the window stays within days 1-365
+      window_sst <- baseline_365 %>%
+        filter(Day_365 %in% window_days) %>%
+        pull(SST)
+#selecting temperatures that belong to the 11 day window
+      quantile(window_sst, probs = 0.90, na.rm = TRUE)
+#calculates the 90th percentile temperature 
+    })
+  )
+
+head(threshold_table)
+summary(threshold_table$Threshold_90)
+nrow(threshold_table)
+```
+
+```{r}
+#Plotting the threshold 
+ggplot(threshold_table, aes(x = Day_365, y = Threshold_90)) +
+  geom_line() +
+  labs(
+    title = "90th Percentile SST Threshold around Lakshadweep", 
+    subtitle = "1991-2020 baseline, 11-day moving window", 
+    x = "Day of Year",
+    y = "SST Threshold (°C)"
+  ) +
+  theme_minimal()
+```
+## Applying 31-day smoothing 
+Adopted from Hobday et al. 2016, a 31-day moving takes the temperature values for 31 neighbouring days and averages them. 
+```{r}
+#creating a helper function
+smooth_circular <- function(x, window = 31) {
+  half_window <- floor(window / 2)
+
+  sapply(seq_along(x), function(i) {
+    days <- ((i + (-half_window:half_window) - 1) %% length(x)) + 1
+    mean(x[days], na.rm = TRUE)
+  })
+}
+
+#apply to threshold
+threshold_table <- threshold_table %>%
+  mutate(
+    Threshold_90_smooth = smooth_circular(Threshold_90)
+  )
+
+head(threshold_table)
+
+#calculate and smooth the climatology using the same 365-day calendar
+climatology_365 <- baseline_365 %>%
+  group_by(Day_365) %>%
+  summarise(
+    Mean_SST = mean(SST, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Mean_SST_smooth = smooth_circular(Mean_SST)
+  )
+
+head(climatology_365)
+
+#Plotting the Climatology along with the threshold 
+ggplot(threshold_table, aes(x = Day_365))+
+  geom_line(aes(y = Threshold_90), alpha = 0.4)+
+  geom_line(aes(y = Threshold_90_smooth), linewidth = 0.8)+
+  labs(
+    title = "Smoothed 90th Percentile SST Threshold", 
+    subtitle = "Lakshadweep, 1991-2020 baseline",
+    x = "Day of Year",
+    y = "SST Threshold (°C)"
+  )+
+  theme_minimal()
+```
+## Identifying unusually warm days
+Comparing each day's SST with the corresponding smoothed 90th-percentile threshold.
+
+Note: threshold has 365 days, but full dataset includes leap years. 29 February will be assigned the average of 28 February and 1 March reference values. 
+
+```{r}
+#preparing reference values by combining smoothed climatology and threshold into one table
+reference_table <- threshold_table %>%
+  select(Day_365, Threshold_90_smooth) %>%
+  left_join(
+    climatology_365 %>%
+      select(Day_365, Mean_SST_smooth),
+    by = "Day_365"
+  ) %>%
+  mutate(
+    Month_Day = format(
+      as.Date("2001-01-01") + Day_365 - 1,
+      "%m-%d"
+    )
+  )
+
+#adding reference value for 29 February
+leap_reference <- tibble(
+  Month_Day = "02-29",
+  Threshold_90_smooth = mean(
+    reference_table$Threshold_90_smooth[
+      reference_table$Month_Day %in% c("02-28", "03-01")
+    ]
+  ),
+  Mean_SST_smooth = mean(
+    reference_table$Mean_SST_smooth[
+      reference_table$Month_Day %in% c("02-28", "03-01")
+    ]
+  )
+)
+
+reference_table <- bind_rows(
+  reference_table %>% select(-Day_365),
+  leap_reference
+)
+
+#Matching each daily observation with the appropriate seasonal climatology and threshold
+sst_data <- sst_data %>%
+  mutate(
+    Month_Day = format(Date, "%m-%d")
+  ) %>%
+  left_join(reference_table, by = "Month_Day")
+
+
+#Identifying unusually warm days 
+sst_data <- sst_data %>%
+  mutate(
+    MHW_day = SST > Threshold_90_smooth
+  )
+
+head(sst_data)
+
+sum(sst_data$MHW_day, na.rm = TRUE)
+
+table(sst_data$MHW_day, useNA = "ifany")
+```
+1,816 days where the SST exceeded the smoothed 90th-percentile threshold. These are unusually warm days, not marine heatwaves. 
+
+## Identifying consecutive warm periods
+Periods where SST remained above the threshold for at least 5 consecutive days.
+
+```{r}
+sst_data <- sst_data %>%
+  arrange(Date) %>%
+  mutate(
+    new_event = MHW_day &
+      (
+        !lag(MHW_day, default = FALSE) |
+        is.na(lag(Date)) |
+        as.numeric(Date - lag(Date)) != 1
+      ),
+    event_id = cumsum(new_event)
+  )
+#"lag()" looks at the previous obs, "!" means not; "is.na()" checks whether that previous date was missing; "Date - lag(Date)" calculates the number of days between observations; "as.numeric()" converts that difference into a number; != 1 checks whether the difference is anything other than one day; "event_id" to make sure R doesn't treat 13 and 15 jan as consecutive days. 
+
+mhw_events <- sst_data %>%
+  filter(MHW_day) %>%
+  group_by(event_id) %>%
+  summarise(
+    Start_Date = min(Date),
+    End_Date = max(Date),
+    Duration = n(),
+    Mean_Intensity = mean(SST - Mean_SST_smooth),
+    Max_Intensity = max(SST - Mean_SST_smooth),
+    .groups = "drop"
+  ) %>%
+  filter(Duration >= 5)
+
+head(mhw_events)
+
+nrow(mhw_events)
+
+summary(mhw_events$Duration)
+
+summary(mhw_events$Mean_Intensity)
+```
+## Longest event
+```{r}
+#selecting the 10 longest events
+mhw_events %>%
+  arrange(desc(Duration)) %>%
+  select(
+    Start_Date,
+    End_Date,
+    Duration,
+    Mean_Intensity,
+    Max_Intensity
+  ) %>%
+  head(10)
+
+mhw_events %>%
+  filter(Duration == max(Duration))
+
+sst_data %>%
+  filter(
+    Date >= as.Date("2023-10-27"),
+    Date <= as.Date("2024-03-15")
+  ) %>%
+  select(
+    Date,
+    SST,
+    Mean_SST_smooth,
+    Threshold_90_smooth,
+    MHW_day
+  )
+
+ggplot(
+  sst_data %>%
+    filter(
+      Date >= as.Date("2023-10-27"),
+      Date <= as.Date("2024-03-15")
+    ),
+  aes(x = Date)
+) +
+  geom_line(aes(y = SST), colour = "red") +
+  geom_line(aes(y = Threshold_90_smooth), colour = "blue") +
+  labs(
+    title = "Longest Detected Marine Heatwave",
+    subtitle = "Lakshadweep, October 2023 – March 2024",
+    x = "Date",
+    y = "SST (°C)"
+  ) +
+  theme_minimal()
+
+```
+## Annual marine heatwave frequency 
+```{r}
+annual_frequency <- tibble(
+  Year = 1991:2025
+) %>%
+  left_join(annual_frequency, by = "Year") %>%
+  mutate(
+    Number_of_Events = replace_na(Number_of_Events, 0)
+  )
+
+head(annual_frequency)
+sum(annual_frequency$Number_of_Events)
+
+ggplot(annual_frequency,
+       aes(x = Year, y = Number_of_Events)) +
+  geom_col() +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_x_continuous(breaks = seq(1991, 2025, 5)) +
+  labs(
+    title = "Annual Marine Heatwave Frequency around Lakshadweep",
+    subtitle = "1991–2025",
+    x = "Year",
+    y = "Number of Marine Heatwave Events"
+  ) +
+  theme_minimal()
+```
+## Annual marine heatwave days
+```{r}
+#Identify qualifying event days
+mhw_event_days <- sst_data %>%
+  filter(MHW_day) %>%
+  group_by(event_id) %>%
+  filter(n() >= 5) %>%
+  ungroup()
+
+#Count event days per year
+annual_mhw_days <- mhw_event_days %>%
+  mutate(Year = lubridate::year(Date)) %>%
+  group_by(Year) %>%
+  summarise(
+    MHW_Days = n(),
+    .groups = "drop"
+  )
+
+#Include years with 0 event days
+annual_mhw_days <- tibble(Year = 1991:2025) %>%
+  left_join(annual_mhw_days, by = "Year") %>%
+  mutate(MHW_Days = replace_na(MHW_Days, 0))
+
+#Plotting 
+ggplot(annual_mhw_days, aes(x = Year, y = MHW_Days)) +
+  geom_col() +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_x_continuous(breaks = seq(1991, 2025, 5)) +
+  labs(
+    title = "Annual Marine Heatwave Days around Lakshadweep",
+    subtitle = "1991–2025",
+    x = "Year",
+    y = "Number of Marine Heatwave Days"
+  ) +
+  theme_minimal()
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
